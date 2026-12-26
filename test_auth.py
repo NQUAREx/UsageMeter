@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -106,6 +107,34 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaises(auth.AlreadyBound):
             auth.bind(self.db, self.url)
         self.assertEqual(auth.setting(self.db, 'protected'), auth.origin(self.url))
+
+    def test_unbind_is_local_mode(self):
+        auth.remember(self.db, 'protected', auth.origin(self.url))
+        auth.unbind(self.db)
+        meter.put(self.db, self.dev, 'local', 1798300000, 'command')
+        self.db.commit()
+        with patch.object(auth, 'post') as post:
+            for url in (None, ''):
+                meter.sync(self.db, url)
+                auth.heartbeat(self.db, url)
+            # Явно заданный адрес не включает старый транспорт в обход привязки.
+            with self.assertRaises(auth.AccessDenied):
+                meter.sync(self.db, self.url)
+            # Отказ сервера остаётся ошибкой и без адреса.
+            auth.remember(self.db, 'protected', 'paused')
+            with self.assertRaises(auth.AccessDenied):
+                meter.sync(self.db, '')
+            post.assert_not_called()
+        self.assertEqual(auth.pending(self.db), 1)
+
+    def test_once_after_unbind(self):
+        auth.unbind(self.db)
+        program = [sys.executable, str(Path(meter.__file__)), 'once', '--db', str(self.path)]
+        env = dict(os.environ, CODEX_HOME=str(self.root), LOCALAPPDATA=str(self.root), METER_URL='')
+        done = subprocess.run(program, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(json.loads(self.path.with_suffix('.status.json').read_text())['sync'], 'local')
+        self.assertEqual(subprocess.run(program + ['--url', self.url], env=env, capture_output=True, timeout=30).returncode, 1)
 
     def test_heartbeat_during_long_scan(self):
         # Чтение журналов стоит, часы идут. Таймер работает на своём соединении.

@@ -12,6 +12,8 @@ from urllib import error, request
 from urllib.parse import urlsplit
 
 VERSION = '0.2.0+device'
+# Отвязка по решению пользователя. Значение paused остаётся за отказом сервера и незавершённой регистрацией.
+LOCAL = 'local'
 BASE = pathlib.Path(os.environ.get('LOCALAPPDATA', pathlib.Path.home())) / 'UsageMeter'
 
 
@@ -121,7 +123,7 @@ def post(url, data, token=None, timeout=15):
 
 
 def bind(db, url):
-    if setting(db, 'protected') not in (None, 'paused'):
+    if setting(db, 'protected') not in (None, 'paused', LOCAL):
         raise AlreadyBound()
     site = origin(url)
     dev = setting(db, 'device')
@@ -146,7 +148,7 @@ class AlreadyBound(Exception):
 
 
 def unbind(db):
-    remember(db, 'protected', 'paused')
+    remember(db, 'protected', LOCAL)
     (BASE / (uuid.UUID(setting(db, 'device')).hex + '.dpapi')).unlink(missing_ok=True)
 
 
@@ -154,7 +156,9 @@ def destination(db, url):
     site = setting(db, 'protected')
     if site is None:
         return url, None
-    if site == 'paused':
+    if site == LOCAL and not url:
+        return None, None
+    if site in ('paused', LOCAL):
         raise AccessDenied()
     if url and origin(url) != site:
         raise WrongOrigin()

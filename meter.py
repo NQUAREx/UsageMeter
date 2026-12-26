@@ -455,7 +455,9 @@ def collect(args,path,c,network):
                     with c:snapshot(c,device(c),int(time.time()),r)
                     status['probe']='ok'
                 except Exception as ex:status['probe']=type(ex).__name__
-            if args.mode=='once':sync(c,args.url)
+            if args.mode=='once':
+                if auth.setting(c,'protected')==auth.LOCAL and not args.url:status['sync']='local'
+                else:sync(c,args.url)
             else:
                 network.tick(c)
                 status.update(network.errors.copy())
