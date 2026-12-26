@@ -1,0 +1,12 @@
+__pycache__/
+*.db*
+*.sqlite*
+*.jsonl
+*.log
+*.status.json
+*.exe
+*.zip
+*.spec
+dist/
+build/
+.env
