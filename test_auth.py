@@ -1,8 +1,10 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -53,6 +55,7 @@ class DeviceTests(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
                 calls.append(self.path)
                 self.send_response(307)
                 self.send_header('Location', '/elsewhere')
@@ -103,6 +106,45 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaises(auth.AlreadyBound):
             auth.bind(self.db, self.url)
         self.assertEqual(auth.setting(self.db, 'protected'), auth.origin(self.url))
+
+    def test_heartbeat_during_long_scan(self):
+        # Чтение журналов стоит, часы идут. Таймер работает на своём соединении.
+        auth.remember(self.db, 'protected', auth.origin(self.url))
+        now, beats, reading, release = [0], [], threading.Event(), threading.Event()
+
+        def scan(db):
+            reading.set()
+            release.wait(20)
+            raise KeyboardInterrupt()
+
+        def post(url, *args):
+            beats.append(now[0])
+            return 200, b'{"serverTime":"2026-12-26T17:00:10Z"}'
+
+        def drive():
+            reading.wait(10)
+            for t in (0, 60, 120, 1000):
+                now[0] = t
+                end = time.monotonic() + 4
+                while t not in beats and time.monotonic() < end:
+                    time.sleep(.02)
+            release.set()
+
+        net = meter.Network(self.path, None, lambda: now[0])
+        driver = threading.Thread(target=drive)
+        driver.start()
+        with patch.object(meter, 'scan', scan), patch.object(meter, 'Network', return_value=net), \
+                patch.object(auth, 'vault', return_value='test'), patch.object(auth, 'post', side_effect=post), \
+                patch.object(sys, 'argv', ['meter.py', 'watch', '--db', str(self.path)]):
+            started = time.monotonic()
+            with self.assertRaises(KeyboardInterrupt):
+                meter.main()
+            driver.join()
+            net.workers['heartbeat'].join(2)
+        # За пропущенные минуты уходит один heartbeat, выход не ждёт таймер.
+        self.assertEqual(beats, [0, 60, 120, 1000])
+        self.assertLess(time.monotonic() - started, 18)
+        self.assertFalse(net.timer.is_alive())
 
 
 if __name__ == '__main__':

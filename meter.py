@@ -4,6 +4,7 @@ import device_auth as auth
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from collections import Counter
+from contextlib import closing
 P=pathlib.Path
 HOME=P(os.getenv('CODEX_HOME',P.home()/'.codex'))
 BASE=P(os.getenv('LOCALAPPDATA',P.home()))/'UsageMeter'
@@ -280,6 +281,9 @@ class Network:
         self.next_beat=0
         self.workers={}
         self.errors={}
+        self.lock=threading.Lock()
+        self.stopped=threading.Event()
+        self.timer=None
 
     def run(self,name,action):
         try:
@@ -298,15 +302,44 @@ class Network:
             worker.start()
 
     def tick(self,db,upload=True):
-        if self.clock()>=self.next_beat and auth.setting(db,'protected'):
-            self.next_beat=self.clock()+60
-            self.start('heartbeat',auth.heartbeat)
-        if upload:self.start('sync',sync)
+        with self.lock:
+            if self.clock()>=self.next_beat and auth.setting(db,'protected'):
+                self.next_beat=self.clock()+60
+                self.start('heartbeat',auth.heartbeat)
+            if upload:self.start('sync',sync)
+
+    def pulse(self,every=1):
+        """Heartbeat по своему таймеру и соединению. Долгое чтение журналов его не задерживает."""
+        def loop():
+            while not self.stopped.is_set():
+                try:
+                    with closing(sqlite3.connect(self.path,timeout=5)) as db:
+                        while not self.stopped.wait(every):
+                            self.tick(db,upload=False)
+                            self.errors.pop('timer',None)
+                except Exception as exc:
+                    self.errors['timer']=type(exc).__name__
+                    self.stopped.wait(every)
+        self.timer=threading.Thread(target=loop,daemon=True)
+        self.timer.start()
+
+    def close(self):
+        self.stopped.set()
+        if self.timer:self.timer.join(2)
 
 def write_status(path,c,status):
-    status['pending']=auth.pending(c)
-    status['parse_errors']=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0]
-    path.with_suffix('.status.json').write_text(json.dumps(status))
+    """Файл диагностики не влияет на сбор. Возвращает имя ошибки, следующий проход повторит запись."""
+    target=path.with_suffix('.status.json')
+    draft=target.with_name(f'{target.name}.{os.getpid()}.tmp')
+    try:
+        status['pending']=auth.pending(c)
+        status['parse_errors']=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0]
+        status['held']=c.execute('SELECT count(DISTINCT id) FROM holds').fetchone()[0]
+        try:
+            draft.write_text(json.dumps(status))
+            os.replace(draft,target)
+        finally:draft.unlink(missing_ok=True)
+    except (OSError,sqlite3.Error) as ex:return type(ex).__name__
 def report(c,month,weights=None):
     start=datetime.strptime(month,'%Y-%m').replace(tzinfo=timezone.utc)
     end=start.replace(year=start.year+(start.month==12),month=start.month%12+1)
@@ -401,9 +434,17 @@ def main():
         print(json.dumps(report(c,args.month,json.loads(args.weights.read_text(encoding='utf-8-sig')) if args.weights else None),indent=2))
         return
     network=Network(path,args.url)
+    if args.mode=='watch':network.pulse()
+    try:collect(args,path,c,network)
+    finally:
+        network.close()
+        c.close()
+def collect(args,path,c,network):
     due=0
+    problem=None
     while True:
         status={'utc':int(time.time())}
+        if problem:status['status_error']=problem
         try:
             status['file_errors']=scan(c)
             if args.probe and time.time()>=due:
@@ -417,15 +458,17 @@ def main():
             if args.mode=='once':sync(c,args.url)
             else:
                 network.tick(c)
-                status.update(network.errors)
+                status.update(network.errors.copy())
         except Exception as ex:status['error']=type(ex).__name__
-        write_status(path,c,status)
+        problem=write_status(path,c,status)
         if args.mode=='once':
+            if problem:status['status_error']=problem
             print(status)
             if 'error' in status:raise SystemExit(1)
             break
         wake=time.monotonic()+max(2,args.interval)
         while time.monotonic()<wake:
             time.sleep(min(1,max(0,wake-time.monotonic())))
-            network.tick(c,upload=False)
+            try:network.tick(c,upload=False)
+            except sqlite3.Error as ex:network.errors['timer']=type(ex).__name__
 if __name__=='__main__':main()

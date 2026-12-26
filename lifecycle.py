@@ -127,19 +127,41 @@ def desktop(path, url, interval, active=running):
             network = meter.Network(path, url)
             status = {}
 
+            def attempt(name, action, default=None):
+                """Сбой одного прохода виден в статусе и не завершает сбор."""
+                try:
+                    result = action()
+                    status.pop(name, None)
+                    return result
+                except Exception as exc:
+                    status[name] = type(exc).__name__
+                    return default
+
             def save():
-                meter.write_status(path, db, dict(status, utc=int(time.time()), **network.errors))
+                problem = meter.write_status(path, db, dict(status, utc=int(time.time()), **network.errors.copy()))
+                if problem:
+                    status['status_error'] = problem
+                else:
+                    status.pop('status_error', None)
 
             def positions():
                 return db.execute('SELECT file,pos FROM offsets ORDER BY file').fetchall()
 
-            def read():
+            def collect():
                 before = positions()
                 status['file_errors'] = meter.scan(db)
-                save()
                 return positions() != before
 
-            def finish(seconds):
+            def read():
+                # Heartbeat начинается только после обнаружения приложения.
+                if not network.timer:
+                    network.pulse()
+                # После сбоя проход не считается тихим, иначе при выходе потеряются последние строки.
+                changed = attempt('error', collect, True)
+                save()
+                return changed
+
+            def deliver(seconds):
                 end = time.monotonic() + seconds
                 previous = network.workers.get('sync')
                 if previous:
@@ -148,7 +170,13 @@ def desktop(path, url, interval, active=running):
                     network.start('sync', lambda c, u: meter.sync(c, u, deadline=end))
                     network.workers['sync'].join(max(0, end - time.monotonic()))
                 if network.workers['sync'].is_alive():
-                    status['error'] = 'TimeoutError'
+                    raise TimeoutError()
+
+            def finish(seconds):
+                attempt('finish', lambda: deliver(seconds))
                 save()
 
-            session(active, read, lambda: network.tick(db), finish, interval)
+            try:
+                session(active, read, lambda: attempt('upload', lambda: network.tick(db)), finish, interval)
+            finally:
+                network.close()
