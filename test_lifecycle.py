@@ -40,6 +40,20 @@ class LifecycleTests(unittest.TestCase):
                           2, lambda: clock.now, clock.sleep)
         self.assertEqual(clock.now, 15)
 
+    def test_detector_failure_during_exit(self):
+        clock = Clock()
+        reads, finishes = [], []
+
+        def detector():
+            if clock.now:
+                raise OSError()
+            return True
+
+        lifecycle.session(detector, lambda: reads.append(clock.now), lambda: None,
+                          finishes.append, 2, lambda: clock.now, clock.sleep)
+        self.assertEqual(len(reads), 3)
+        self.assertEqual(finishes, [10])
+
     def test_singleton_and_crash(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'local.db'

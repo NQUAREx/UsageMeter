@@ -17,7 +17,7 @@ $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe' AND SessionId=$session" |
     Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '(?i)(^|\s)--type[=\s]' } |
     ForEach-Object {
-        if ((Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $sid) {
+        if ((Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid -eq $sid) {
             "$($_.ProcessId) $($pkg.PackageFamilyName)"
         }
     }
@@ -73,7 +73,16 @@ def singleton(path):
         yield True
 
 
-def session(active, read, upload, finish, interval, clock=time.monotonic, sleep=time.sleep):
+def session(sensor, read, upload, finish, interval, clock=time.monotonic, sleep=time.sleep):
+    def active():
+        for attempt in range(2):
+            try:
+                return sensor()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if attempt == 0:
+                    sleep(1)
+        return False
+
     start = clock()
     while not active():
         if clock() - start >= 15:
@@ -91,8 +100,6 @@ def session(active, read, upload, finish, interval, clock=time.monotonic, sleep=
                     sleep(1)
                     if active():
                         break
-                else:
-                    break
                 break
             if clock() >= due:
                 break
