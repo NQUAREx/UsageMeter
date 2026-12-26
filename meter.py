@@ -402,6 +402,9 @@ def report(c,month,weights=None):
         for v in out.values():v[metric+'_pct']=round(v[metric]*100/total,5) if total else None
     return dict(month_utc=month,installation=device(c),devices=out,model_tokens=models,limits=limits,
                 parse_errors=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0])
+def confirm(person,site,installation):
+    print(f'Сервер: {site}\nУчастник: {person or "не сообщён"}\nУстановка: {installation}')
+    return input('Включить отправку для этого участника? [да/нет] ').strip().lower() in ('да','д','yes','y')
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('mode',choices=['once','watch','report','server','bind','unbind','desktop'])
@@ -410,6 +413,7 @@ def main():
     ap.add_argument('--port',type=int,default=8765)
     ap.add_argument('--url',default=os.getenv('METER_URL'))
     ap.add_argument('--weights',type=P)
+    ap.add_argument('--participant',help='ожидаемый участник для bind')
     ap.add_argument('--probe',action='store_true')
     ap.add_argument('--interval',type=int,default=30)
     args=ap.parse_args()
@@ -422,7 +426,9 @@ def main():
     c=connect(path)
     if args.mode in ('bind','unbind'):
         try:
-            if args.mode=='bind':auth.bind(c,args.url)
+            if args.mode=='bind':
+                person=auth.bind(c,args.url,args.participant,None if args.participant else confirm)
+                print(f'Отправка включена. Участник: {person}, установка: {device(c)[:8]}')
             else:auth.unbind(c)
         except Exception as ex:
             raise SystemExit(type(ex).__name__) from None

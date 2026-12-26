@@ -136,6 +136,27 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.with_suffix('.status.json').read_text())['sync'], 'local')
         self.assertEqual(subprocess.run(program + ['--url', self.url], env=env, capture_output=True, timeout=30).returncode, 1)
 
+    def test_participant_is_checked_before_sending(self):
+        reply = dict(deviceId=str(auth.uuid.UUID(self.dev)), deviceToken='synthetic', participantId='samir')
+        answer = lambda *args: (201, json.dumps(reply).encode())
+        with patch('getpass.getpass', return_value='code'), patch.object(auth, 'post', side_effect=answer), \
+                patch.object(auth, 'vault') as vault:
+            seen = []
+            for expected, confirm in (('zhenya', None), (None, lambda *args: seen.append(args))):
+                with self.assertRaises(auth.WrongParticipant):
+                    auth.bind(self.db, self.url, expected, confirm)
+                self.assertEqual(auth.setting(self.db, 'protected'), 'paused')
+            vault.assert_not_called()
+            self.assertEqual(seen, [('samir', auth.origin(self.url), self.dev[:8])])
+            # Управляющие символы из ответа не попадают в консоль.
+            reply['participantId'] = '\x1b[2Jsamir'
+            with self.assertRaises(auth.WrongParticipant):
+                auth.bind(self.db, self.url, None, lambda *args: seen.append(args))
+            self.assertIsNone(seen[-1][0])
+            reply['participantId'] = 'samir'
+            self.assertEqual(auth.bind(self.db, self.url, 'samir'), 'samir')
+            self.assertEqual(auth.setting(self.db, 'protected'), auth.origin(self.url))
+
     def test_heartbeat_during_long_scan(self):
         # Чтение журналов стоит, часы идут. Таймер работает на своём соединении.
         auth.remember(self.db, 'protected', auth.origin(self.url))

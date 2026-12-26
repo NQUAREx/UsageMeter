@@ -4,6 +4,7 @@ import getpass
 import json
 import os
 import pathlib
+import re
 import tempfile
 import uuid
 import warnings
@@ -26,6 +27,10 @@ class StorageUnavailable(Exception):
 
 
 class WrongOrigin(Exception):
+    pass
+
+
+class WrongParticipant(Exception):
     pass
 
 
@@ -122,7 +127,8 @@ def post(url, data, token=None, timeout=15):
         raise
 
 
-def bind(db, url):
+def bind(db, url, expected=None, confirm=None):
+    """Включает отправку только после проверки участника, которого назначил сервер."""
     if setting(db, 'protected') not in (None, 'paused', LOCAL):
         raise AlreadyBound()
     site = origin(url)
@@ -139,8 +145,14 @@ def bind(db, url):
     result = json.loads(raw)
     if status != 201 or result['deviceId'] != body['deviceId'] or not result['deviceToken']:
         raise ValueError()
+    person = result.get('participantId')
+    if not isinstance(person, str) or not re.fullmatch('[a-zA-Z0-9_.-]{1,80}', person):
+        person = None
+    if (expected and person != expected) or (confirm and not confirm(person, site, dev[:8])):
+        raise WrongParticipant()
     vault(dev, site, result['deviceToken'])
     remember(db, 'protected', site)
+    return person
 
 
 class AlreadyBound(Exception):
