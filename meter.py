@@ -111,13 +111,18 @@ def resume(c,key,stream,now):
 def advance(c,key,stream,now,pos,errors,tier):
     c.execute('INSERT OR REPLACE INTO offsets VALUES(?,?,?,?)',(key,pos,errors,tier))
     c.execute('INSERT OR REPLACE INTO marks VALUES(?,?,?,?)',(key,pos,json.dumps(now),footprint(stream,pos)))
-def local_starts(c,folder):
+def desktop_logs(base):
+    """Папки журналов Desktop. Пакет Windows хранит свою копию LOCALAPPDATA внутри Packages."""
+    yield base/'Codex'/'Logs',''
+    for package in base.glob('Packages/OpenAI.Codex_*'):
+        yield package/'LocalCache'/'Local'/'Codex'/'Logs',package.name+'/'
+def local_starts(c,folder,prefix=''):
     # Only the desktop RPC completion log is evidence. Rollouts may be replicated.
     errors=0
     # Маска включает журналы, переименованные при ротации, например desktop.log.1.
     for f in folder.rglob('*.log*'):
         try:
-            key=digest('rpc',f.relative_to(folder).as_posix())
+            key=digest('rpc',prefix+f.relative_to(folder).as_posix())
             now=changed(c,key,f)
             if not now:continue
             size=now[2]
@@ -203,8 +208,9 @@ def attribute(c,dev):
         else:
             store(c,(dev,key,ts,'proof',WITHDRAWN,0,0,0,0,0,0))
             c.execute('UPDATE events SET sent=0 WHERE device=? AND id=?',(dev,key))
-def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
-    dev=device(c);fail=local_starts(c,logs)
+def scan(c,home=HOME,logs=None):
+    dev=device(c)
+    fail=sum(local_starts(c,*x) for x in ([(logs,)] if logs else desktop_logs(BASE.parent)))
     with c:
         if not c.execute("SELECT 1 FROM settings WHERE k='origin_v1'").fetchone():
             c.execute("DELETE FROM offsets WHERE tier!='rpc'")

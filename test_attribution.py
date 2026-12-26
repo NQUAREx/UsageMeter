@@ -59,6 +59,24 @@ class AttributionTests(unittest.TestCase):
         pc.scan()
         self.assertEqual(pc.totals(), {pc.dev: 65})
 
+    def test_logs_inside_windows_package(self):
+        pc = PC(self, 'pc')
+        pc.history(turn('A', 0, 10) + turn('B', 5000, 20) + turn('C', 9000, 40))
+        base = pc.root / 'local'
+        package = base / 'Packages/OpenAI.Codex_test/LocalCache/Local/Codex/Logs/2026'
+        # Одинаковые имена в двух папках не должны делить одну позицию чтения.
+        logs = ((base / 'Codex/Logs/2026', 0), (package, 5000),
+                (base / 'Packages/Other_test/LocalCache/Local/Codex/Logs', 9000))
+        with patch.object(meter, 'BASE', base / 'UsageMeter'):
+            meter.scan(pc.db, pc.root)
+            self.assertEqual(pc.totals(), {'unattributed': 70})
+            for folder, ms in logs:
+                folder.mkdir(parents=True)
+                (folder / 'desktop.log').write_bytes(start(ms))
+            for _ in range(2):
+                self.assertEqual(meter.scan(pc.db, pc.root), 0)
+        self.assertEqual(pc.totals(), {pc.dev: 30, 'unattributed': 40})
+
     def test_two_local_starts_are_not_paired_by_guess(self):
         pc = PC(self, 'pc')
         pc.history(turn('one', 0, 10) + turn('two', 700, 20))
