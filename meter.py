@@ -208,6 +208,10 @@ def report(c,month,weights=None):
     out={};limits={};models={};seen=set()
     shared={r[0] for r in c.execute("SELECT id FROM events WHERE kind!='limit' GROUP BY id HAVING count(*)>1")}
     proofs={}
+    conflicts = dict(c.execute('''SELECT id, MIN(ts) FROM events WHERE kind='usage'
+        GROUP BY id HAVING MIN(ts)!=MAX(ts) OR MIN(model)!=MAX(model)
+        OR MIN(a)!=MAX(a) OR MIN(b)!=MAX(b) OR MIN(c)!=MAX(c)
+        OR MIN(d)!=MAX(d) OR MIN(e)!=MAX(e) OR MIN(f)!=MAX(f)'''))
     for key,owner in c.execute("SELECT id,device FROM events WHERE kind='proof'"):
         proofs.setdefault(key,set()).add(owner)
     for dev,key,ts,k,m,a,b,x,d,e,f,_ in c.execute('SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts,id,device',(start.timestamp(),end.timestamp())):
@@ -223,11 +227,15 @@ def report(c,month,weights=None):
         seen.add(key)
         if k=='usage':
             owners=proofs.get(digest('proof',key),set())
-            if len(owners)==1:
+            if key in conflicts:
+                if ts!=conflicts[key]:continue
+                dev='ambiguous'
+            elif len(owners)==1:
                 dev=next(iter(owners))
             else:dev='ambiguous' if owners else 'unattributed'
         elif key in shared:dev='ambiguous'
         s=out.setdefault(dev,Counter())
+        if k=='usage' and key in conflicts:s['conflicting_usage']+=1
         s[k]+=1
         if k=='usage':
             s.update(dict(zip(FIELDS,[a,b,x,d,e,f])))

@@ -31,7 +31,14 @@ def run():
                     values = devices[owner]
                     assert values['total_tokens'] == 10 and values['units'] == 20
                     assert values['units_pct'] == values['total_tokens_pct'] == 100
-    print('PASS 6 proof permutations, replay, late competing proof')
+        with closing(meter.connect(Path(tmp) / 'conflict.db')) as db:
+            for dev, when, n in [(b, ts+5000000, 20), (a, ts, 10)]:
+                meter.put(db, dev, 'fixture', when, 'usage', 'demo', (n, 0, 0, 0, n, 0))
+            meter.put(db, b, key, ts, 'proof')
+            conflict = meter.report(db, '2026-12')['devices']['ambiguous']
+            assert conflict['conflicting_usage'] == 1 and conflict['total_tokens'] == 10
+            assert not meter.report(db, '2027-02')['devices']
+    print('PASS 6 proof permutations, replay, late competing proof, inconsistent replicas')
 
 
 if __name__ == '__main__':
