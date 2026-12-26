@@ -1,5 +1,6 @@
 """Windows usage meter. Only numeric counters and validated labels leave the parser."""
-import argparse, hashlib, json, os, pathlib, re, sqlite3, time, uuid, urllib.request
+import argparse, hashlib, json, os, pathlib, re, sqlite3, time, uuid, threading
+import device_auth as auth
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from collections import Counter
@@ -150,20 +151,55 @@ def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
                     if st.st_size:put(c,dev,path.relative_to(home).as_posix(),int(st.st_mtime),'image_file')
                 except OSError:fail+=1
     return fail
-def sync(c,url):
-    u=urlsplit(url)
-    if u.username or u.password or u.query or u.fragment or u.path!='/events' or not (u.scheme=='https' or (u.scheme=='http' and u.hostname=='127.0.0.1')):raise ValueError()
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self,*args):return None
-    client=urllib.request.build_opener(NoRedirect())
+def sync(c,url,deadline=None):
     while True:
+        endpoint, token = auth.destination(c, url)
+        if not endpoint:return
+        auth.origin(endpoint)
+        if urlsplit(endpoint).path!='/events':raise ValueError()
         rows=c.execute('SELECT * FROM events WHERE sent=0 LIMIT 250').fetchall()
         if not rows:return
+        if token and any(r[0]!=device(c) for r in rows):raise auth.AccessDenied()
         data=json.dumps([r[:-1] for r in rows]).encode()
-        req=urllib.request.Request(url,data,{'Content-Type':'application/json'})
-        with client.open(req,timeout=15) as res:
-            if res.status!=200 or res.read(100)!=digest(data.decode()).encode():raise ValueError()
+        timeout=15 if deadline is None else min(15,deadline-time.monotonic())
+        if timeout<=0:raise TimeoutError()
+        status,ack=auth.send(c,endpoint,data,token,timeout)
+        if status!=200 or ack!=digest(data.decode()).encode():raise ValueError()
         with c:c.executemany('UPDATE events SET sent=1 WHERE device=? AND id=?',[r[:2] for r in rows])
+
+class Network:
+    def __init__(self,path,url,clock=time.monotonic):
+        self.path,self.url,self.clock=path,url,clock
+        self.next_beat=0
+        self.workers={}
+        self.errors={}
+
+    def run(self,name,action):
+        try:
+            with sqlite3.connect(self.path,timeout=5) as db:
+                action(db,self.url)
+            self.errors.pop(name,None)
+        except Exception as exc:
+            self.errors[name]=type(exc).__name__
+        finally:
+            if 'db' in locals():db.close()
+
+    def start(self,name,action):
+        if name not in self.workers or not self.workers[name].is_alive():
+            worker=threading.Thread(target=self.run,args=(name,action),daemon=True)
+            self.workers[name]=worker
+            worker.start()
+
+    def tick(self,db,upload=True):
+        if self.clock()>=self.next_beat and auth.setting(db,'protected'):
+            self.next_beat=self.clock()+60
+            self.start('heartbeat',auth.heartbeat)
+        if upload:self.start('sync',sync)
+
+def write_status(path,c,status):
+    status['pending']=auth.pending(c)
+    status['parse_errors']=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0]
+    path.with_suffix('.status.json').write_text(json.dumps(status))
 def report(c,month,weights=None):
     start=datetime.strptime(month,'%Y-%m').replace(tzinfo=timezone.utc)
     end=start.replace(year=start.year+(start.month==12),month=start.month%12+1)
@@ -212,7 +248,7 @@ def report(c,month,weights=None):
                 parse_errors=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0])
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument('mode',choices=['once','watch','report','server'])
+    ap.add_argument('mode',choices=['once','watch','report','server','bind','unbind'])
     ap.add_argument('--db',type=P)
     ap.add_argument('--month',default=datetime.now(timezone.utc).strftime('%Y-%m'))
     ap.add_argument('--port',type=int,default=8765)
@@ -223,12 +259,20 @@ def main():
     args=ap.parse_args()
     path=args.db or BASE/('server.db' if args.mode=='server' else 'local.db')
     c=connect(path)
+    if args.mode in ('bind','unbind'):
+        try:
+            if args.mode=='bind':auth.bind(c,args.url)
+            else:auth.unbind(c)
+        except Exception as ex:
+            raise SystemExit(type(ex).__name__) from None
+        return
     if args.mode=='server':
         from receiver import serve
         serve(path,args.port).serve_forever()
     if args.mode=='report':
         print(json.dumps(report(c,args.month,json.loads(args.weights.read_text(encoding='utf-8-sig')) if args.weights else None),indent=2))
         return
+    network=Network(path,args.url)
     due=0
     while True:
         status={'utc':int(time.time())}
@@ -242,14 +286,18 @@ def main():
                     with c:snapshot(c,device(c),int(time.time()),r)
                     status['probe']='ok'
                 except Exception as ex:status['probe']=type(ex).__name__
-            if args.url:sync(c,args.url)
-            status['pending']=c.execute('SELECT count(*) FROM events WHERE sent=0').fetchone()[0]
-            status['parse_errors']=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0]
+            if args.mode=='once':sync(c,args.url)
+            else:
+                network.tick(c)
+                status.update(network.errors)
         except Exception as ex:status['error']=type(ex).__name__
-        path.with_suffix('.status.json').write_text(json.dumps(status))
+        write_status(path,c,status)
         if args.mode=='once':
             print(status)
             if 'error' in status:raise SystemExit(1)
             break
-        time.sleep(max(2,args.interval))
+        wake=time.monotonic()+max(2,args.interval)
+        while time.monotonic()<wake:
+            time.sleep(min(1,max(0,wake-time.monotonic())))
+            network.tick(c,upload=False)
 if __name__=='__main__':main()
