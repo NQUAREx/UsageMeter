@@ -44,6 +44,7 @@ def extend(c):
     CREATE INDEX IF NOT EXISTS task_times ON tasks(thread,ms);
     CREATE INDEX IF NOT EXISTS more_task_times ON more_tasks(thread,ms);
     CREATE INDEX IF NOT EXISTS link_turns ON links(turn);
+    CREATE TABLE IF NOT EXISTS marks(file TEXT PRIMARY KEY,pos INTEGER,stat TEXT,print TEXT);
     CREATE TABLE IF NOT EXISTS holds(id TEXT,reason TEXT,PRIMARY KEY(id,reason));
     CREATE TABLE IF NOT EXISTS drafts(device TEXT,id TEXT,PRIMARY KEY(device,id));
     COMMIT;
@@ -83,17 +84,44 @@ def snapshot(c,dev,ts,r):
             pool=label(r.get('limit_id',r.get('limitId','codex')))
             nums=(length,round(pct*100),reset)
             put(c,dev,(pool,ts,nums),ts,'limit',pool,nums)
+def footprint(stream,pos):
+    """Отпечаток начала файла и участка перед позицией. Сам текст не сохраняется."""
+    stream.seek(0)
+    h=hashlib.sha256(stream.read(min(pos,4096)))
+    stream.seek(max(0,pos-4096))
+    h.update(stream.read(min(pos,4096)))
+    return h.hexdigest()
+def changed(c,key,path):
+    """Признаки файла на диске. None, если с прошлого чтения они не менялись или файл пуст."""
+    st=path.stat()
+    now=[st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+    mark=c.execute('SELECT m.stat FROM marks m JOIN offsets o USING(file,pos) WHERE file=?',(key,)).fetchone()
+    return now if now[2] and not (mark and json.loads(mark[0])==now) else None
+def resume(c,key,stream,now):
+    """Позиция, ошибки и скорость для продолжения.
+
+    Продолжать можно лишь тот же выросший файл. Иначе читаем с начала, повторы отсеет SQLite.
+    """
+    row=c.execute('SELECT o.pos,o.errors,o.tier,m.stat,m.print FROM marks m JOIN offsets o USING(file,pos) WHERE file=?',(key,)).fetchone()
+    if row:
+        old=json.loads(row[3])
+        if old[:2]==now[:2] and now[2]>old[2] and footprint(stream,row[0])==row[4]:return row[:3]
+    return 0,0,'unknown'
+def advance(c,key,stream,now,pos,errors,tier):
+    c.execute('INSERT OR REPLACE INTO offsets VALUES(?,?,?,?)',(key,pos,errors,tier))
+    c.execute('INSERT OR REPLACE INTO marks VALUES(?,?,?,?)',(key,pos,json.dumps(now),footprint(stream,pos)))
 def local_starts(c,folder):
     # Only the desktop RPC completion log is evidence. Rollouts may be replicated.
     errors=0
-    for f in folder.rglob('*.log'):
+    # Маска включает журналы, переименованные при ротации, например desktop.log.1.
+    for f in folder.rglob('*.log*'):
         try:
             key=digest('rpc',f.relative_to(folder).as_posix())
-            pos=(c.execute('SELECT pos FROM offsets WHERE file=?',(key,)).fetchone() or (0,))[0]
-            size=f.stat().st_size
-            if size==pos:continue
-            if size<pos:pos=0
+            now=changed(c,key,f)
+            if not now:continue
+            size=now[2]
             with f.open('rb') as stream,c:
+                pos=resume(c,key,stream,now)[0]
                 stream.seek(pos)
                 while stream.tell()<size:
                     line=stream.readline()
@@ -107,7 +135,7 @@ def local_starts(c,folder):
                     try:ms=round(datetime.fromisoformat(line[:24].decode('ascii')).timestamp()*1000)
                     except ValueError:errors+=1;continue
                     c.execute('INSERT OR IGNORE INTO starts VALUES(?,?)',(digest(m[1].decode()),ms))
-                c.execute("INSERT OR REPLACE INTO offsets VALUES(?,?,0,'rpc')",(key,pos))
+                advance(c,key,stream,now,pos,0,'rpc')
         except OSError:errors+=1
     return errors
 
@@ -180,29 +208,38 @@ def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
         if not c.execute("SELECT 1 FROM settings WHERE k='origin_v1'").fetchone():
             c.execute("DELETE FROM offsets WHERE tier!='rpc'")
             c.execute("INSERT INTO settings VALUES('origin_v1','1')")
-    for folder in ['sessions','archived_sessions']:
-        for path in (home/folder).rglob('rollout*.jsonl'):
-            try:
-                key=digest(path.name)
-                pos,errors,tier=c.execute('SELECT pos,errors,tier FROM offsets WHERE file=?',(key,)).fetchone() or (0,0,'unknown')
-                size=path.stat().st_size
-                if size==pos:continue
-                if size<pos:pos=errors=0;tier='unknown'
+    files=[path for folder in ('sessions','archived_sessions') for path in (home/folder).rglob('rollout*.jsonl')]
+    names=Counter(path.name for path in files)
+    for path in files:
+        try:
+            # Имя сохраняет позицию при переносе в архив. Одноимённые файлы различаем по пути.
+            key=digest(path.name) if names[path.name]==1 else digest('rollout',path.relative_to(home).as_posix())
+            now=changed(c,key,path)
+            if not now:continue
+            size=now[2]
+            with path.open('rb') as stream:
+                pos,errors,tier=resume(c,key,stream,now)
                 state=[tier]
-                with path.open('rb') as stream,c:
-                    first=json.loads(stream.readline())
-                    mid=first.get('payload',{}).get('id') if first.get('type')=='session_meta' else None
-                    thread=digest(mid) if mid else None
-                    stream.seek(pos)
-                    while stream.tell()<size:
-                        line=stream.readline()
-                        if not line.endswith(b'\n'):break
-                        pos=stream.tell()
-                        if not any(v in line[:256] for v in (b'token_usage_record',b'event_msg',b'response_item')):continue
-                        try:parse(c,dev,json.loads(line),state,thread)
-                        except (KeyError,TypeError,ValueError,AttributeError,OverflowError):errors+=1
-                    c.execute('INSERT OR REPLACE INTO offsets VALUES(?,?,?,?)',(key,pos,errors,state[0]))
-            except (OSError,ValueError,AttributeError):fail+=1
+                stream.seek(0)
+                first=json.loads(stream.readline())
+                mid=first.get('payload',{}).get('id') if first.get('type')=='session_meta' else None
+                thread=digest(mid) if mid else None
+                rest=True
+                while rest:
+                    # Порции не дают большому файлу надолго закрыть базу для heartbeat и отправки.
+                    with c:
+                        stream.seek(pos)
+                        for _ in range(5000):
+                            line=stream.readline() if pos<size else b''
+                            rest=line.endswith(b'\n')
+                            if not rest:break
+                            pos=stream.tell()
+                            if not any(v in line[:256] for v in (b'token_usage_record',b'event_msg',b'response_item')):continue
+                            try:parse(c,dev,json.loads(line),state,thread)
+                            except (KeyError,TypeError,ValueError,AttributeError,OverflowError,RecursionError):errors+=1
+                        # Недочитанный файл запоминаем короче настоящего, чтобы следующий проход его продолжил.
+                        advance(c,key,stream,[*now[:2],pos,*now[3:]] if rest else now,pos,errors,state[0])
+        except (OSError,ValueError,AttributeError,RecursionError):fail+=1
     with c:
         attribute(c,dev)
         for path in (home/'generated_images').rglob('*'):
