@@ -174,7 +174,7 @@ def report(c,month,weights=None):
     proofs={}
     for key,owner in c.execute("SELECT id,device FROM events WHERE kind='proof'"):
         proofs.setdefault(key,set()).add(owner)
-    for dev,key,ts,k,m,a,b,x,d,e,f,_ in c.execute('SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts',(start.timestamp(),end.timestamp())):
+    for dev,key,ts,k,m,a,b,x,d,e,f,_ in c.execute('SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts,id,device',(start.timestamp(),end.timestamp())):
         if k=='proof':continue
         if k=='limit':
             pool=f'{dev}/{m}/{a}min'
@@ -188,9 +188,7 @@ def report(c,month,weights=None):
         if k=='usage':
             owners=proofs.get(digest('proof',key),set())
             if len(owners)==1:
-                if dev not in owners:
-                    seen.remove(key)
-                    continue
+                dev=next(iter(owners))
             else:dev='ambiguous' if owners else 'unattributed'
         elif key in shared:dev='ambiguous'
         s=out.setdefault(dev,Counter())
