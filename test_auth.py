@@ -98,6 +98,12 @@ class DeviceTests(unittest.TestCase):
         meter.put(self.db, self.dev, 'offline', 1798300000, 'command')
         self.assertEqual(auth.pending(self.db), 1)
 
+    def test_bind_preserves_registration(self):
+        auth.remember(self.db, 'protected', auth.origin(self.url))
+        with self.assertRaises(auth.AlreadyBound):
+            auth.bind(self.db, self.url)
+        self.assertEqual(auth.setting(self.db, 'protected'), auth.origin(self.url))
+
 
 if __name__ == '__main__':
     unittest.main()

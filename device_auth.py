@@ -121,6 +121,8 @@ def post(url, data, token=None, timeout=15):
 
 
 def bind(db, url):
+    if setting(db, 'protected') not in (None, 'paused'):
+        raise AlreadyBound()
     site = origin(url)
     dev = setting(db, 'device')
     with warnings.catch_warnings():
@@ -137,6 +139,10 @@ def bind(db, url):
         raise ValueError()
     vault(dev, site, result['deviceToken'])
     remember(db, 'protected', site)
+
+
+class AlreadyBound(Exception):
+    pass
 
 
 def unbind(db):
