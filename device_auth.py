@@ -127,15 +127,16 @@ def post(url, data, token=None, timeout=15):
         raise
 
 
-def bind(db, url, expected=None, confirm=None):
+def bind(db, url, expected=None, confirm=None, code=None):
     """Включает отправку только после проверки участника, которого назначил сервер."""
     if setting(db, 'protected') not in (None, 'paused', LOCAL):
         raise AlreadyBound()
     site = origin(url)
     dev = setting(db, 'device')
-    with warnings.catch_warnings():
-        warnings.simplefilter('error', getpass.GetPassWarning)
-        code = getpass.getpass('Одноразовый код: ').strip()
+    if code is None:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            code = getpass.getpass('Одноразовый код: ').strip()
     if not code:
         raise ValueError()
     # Потеря ответа регистрации не должна разрешать старую отправку.

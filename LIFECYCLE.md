@@ -4,11 +4,11 @@
 
 ## Подключение и отключение
 
-Подходящее событие для каждого открытия приложения без настройки аудита не подтверждено. Можно создать личный ярлык. Сохраните рядом с собранным EXE файл `Start-Meter.ps1` со следующим содержимым.
+Подходящее событие для каждого открытия приложения без настройки аудита не подтверждено. Проще всего использовать UsageMeterApp.exe, он сам создаёт ярлык, см. README. Для консольного EXE можно создать личный ярлык. Сохраните рядом с собранным EXE файл `Start-Meter.ps1` со следующим содержимым.
 
     $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
     if (!$package) { throw 'Пакет не найден' }
-    $apps = @(Get-StartApps | Where-Object { $_.AppID -like "$($package.PackageFamilyName)!*" })
+    $apps = @(Get-StartApps | Where-Object { $_.AppID -eq "$($package.PackageFamilyName)!App" })
     if ($apps.Count -ne 1) { throw 'Проверьте AppID в Get-StartApps' }
     Start-Process explorer.exe -ArgumentList "shell:AppsFolder\$($apps[0].AppID)"
     Start-Process (Join-Path $PSScriptRoot 'UsageMeter.exe') -ArgumentList 'desktop' -WindowStyle Hidden
