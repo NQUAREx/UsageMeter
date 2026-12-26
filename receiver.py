@@ -1,7 +1,7 @@
 import json
 from http.server import BaseHTTPRequestHandler,HTTPServer
 from contextlib import closing
-from meter import connect,valid,digest
+from meter import connect,valid,digest,store
 def serve(path,port):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
@@ -14,7 +14,7 @@ def serve(path,port):
                 rows=json.loads(body)
                 if not isinstance(rows,list) or not 1<=len(rows)<=250 or not all(isinstance(r,list) and valid(r) for r in rows):raise ValueError()
                 with closing(connect(path)) as c,c:
-                    c.executemany('INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',rows)
+                    for row in rows:store(c,row,1)
             except Exception:
                 self.send_error(400);return
             self.send_response(200);self.end_headers()
