@@ -248,7 +248,7 @@ def report(c,month,weights=None):
                 parse_errors=c.execute('SELECT coalesce(sum(errors),0) FROM offsets').fetchone()[0])
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument('mode',choices=['once','watch','report','server','bind','unbind'])
+    ap.add_argument('mode',choices=['once','watch','report','server','bind','unbind','desktop'])
     ap.add_argument('--db',type=P)
     ap.add_argument('--month',default=datetime.now(timezone.utc).strftime('%Y-%m'))
     ap.add_argument('--port',type=int,default=8765)
@@ -258,6 +258,11 @@ def main():
     ap.add_argument('--interval',type=int,default=30)
     args=ap.parse_args()
     path=args.db or BASE/('server.db' if args.mode=='server' else 'local.db')
+    if args.mode=='desktop':
+        if args.probe:ap.error('--probe доступен в once и watch')
+        from lifecycle import desktop
+        desktop(path,args.url,args.interval)
+        return
     c=connect(path)
     if args.mode in ('bind','unbind'):
         try:
