@@ -9,6 +9,8 @@ HOME=P(os.getenv('CODEX_HOME',P.home()/'.codex'))
 BASE=P(os.getenv('LOCALAPPDATA',P.home()))/'UsageMeter'
 FIELDS='input_tokens cached_input_tokens output_tokens reasoning_output_tokens total_tokens cache_write_input_tokens'.split()
 KINDS={'proof','usage','function','custom','image_call','image_file','image_attempt','limit','mcp','command','search','file_change'}
+COPIES='''(SELECT device,id,ts,kind,model,a,b,c,d,e,f FROM events
+    UNION ALL SELECT device,id,ts,kind,model,a,b,c,d,e,f FROM variants)'''
 def digest(*args):
     return hashlib.sha256(json.dumps(args,separators=(',',':')).encode()).hexdigest()
 def connect(path):
@@ -25,9 +27,19 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS links(response TEXT PRIMARY KEY,turn TEXT);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT);
     """)
+    extend(c)
     c.execute("INSERT OR IGNORE INTO settings VALUES('device',?)",(uuid.uuid4().hex,))
     c.commit()
     return c
+def extend(c):
+    """Таблицы v0.2.0 остаются прежними. Всё, что в них не помещается, хранится рядом."""
+    if c.execute("SELECT 1 FROM sqlite_master WHERE name='variants'").fetchone():return
+    c.executescript("""
+    BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS variants(device TEXT,id TEXT,ts INTEGER,kind TEXT,model TEXT,a INTEGER,b INTEGER,c INTEGER,d INTEGER,e INTEGER,f INTEGER,sent INTEGER DEFAULT 0,PRIMARY KEY(device,id,ts,kind,model,a,b,c,d,e,f));
+    CREATE INDEX IF NOT EXISTS pending_variants ON variants(sent);
+    COMMIT;
+    """)
 def device(c):
     return c.execute("SELECT v FROM settings WHERE k='device'").fetchone()[0]
 def label(v):
@@ -39,7 +51,14 @@ def valid(row):
 def put(c,dev,key,ts,kind,model='-',values=()):
     row=(dev,digest(kind,key),ts,kind,label(model),*values,*([0]*(6-len(values))))
     if not valid(row):raise ValueError()
-    c.execute('INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,0)',row)
+    store(c,row)
+def store(c,row,sent=0):
+    """Первая версия остаётся в events. Отличающиеся копии расхода не теряются."""
+    row=tuple(row)
+    if c.execute('INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(*row,sent)).rowcount:return
+    if row[3]!='usage':return
+    if c.execute('SELECT * FROM events WHERE device=? AND id=?',row[:2]).fetchone()[:-1]!=row:
+        c.execute('INSERT OR IGNORE INTO variants VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(*row,sent))
 def snapshot(c,dev,ts,r):
     for slot in ['primary','secondary']:
         w=r.get(slot) or {}
@@ -151,21 +170,29 @@ def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
                     if st.st_size:put(c,dev,path.relative_to(home).as_posix(),int(st.st_mtime),'image_file')
                 except OSError:fail+=1
     return fail
+def batch(c):
+    # Вторые версии уходят после первых.
+    with c:
+        if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
+        for table in ('events','variants'):
+            rows=c.execute(f'SELECT rowid,* FROM {table} WHERE sent=0 LIMIT 250').fetchall()
+            if rows:break
+    return table,rows
 def sync(c,url,deadline=None):
     while True:
         endpoint, token = auth.destination(c, url)
         if not endpoint:return
         auth.origin(endpoint)
         if urlsplit(endpoint).path!='/events':raise ValueError()
-        rows=c.execute('SELECT * FROM events WHERE sent=0 LIMIT 250').fetchall()
+        table,rows=batch(c)
         if not rows:return
-        if token and any(r[0]!=device(c) for r in rows):raise auth.AccessDenied()
-        data=json.dumps([r[:-1] for r in rows]).encode()
+        if token and any(r[1]!=device(c) for r in rows):raise auth.AccessDenied()
+        data=json.dumps([r[1:-1] for r in rows]).encode()
         timeout=15 if deadline is None else min(15,deadline-time.monotonic())
         if timeout<=0:raise TimeoutError()
         status,ack=auth.send(c,endpoint,data,token,timeout)
         if status!=200 or ack!=digest(data.decode()).encode():raise ValueError()
-        with c:c.executemany('UPDATE events SET sent=1 WHERE device=? AND id=?',[r[:2] for r in rows])
+        with c:c.executemany(f'UPDATE {table} SET sent=1 WHERE rowid=?',[r[:1] for r in rows])
 
 class Network:
     def __init__(self,path,url,clock=time.monotonic):
@@ -203,18 +230,19 @@ def write_status(path,c,status):
 def report(c,month,weights=None):
     start=datetime.strptime(month,'%Y-%m').replace(tzinfo=timezone.utc)
     end=start.replace(year=start.year+(start.month==12),month=start.month%12+1)
+    extend(c)
 
     if weights is None:weights=json.loads(P(__file__).with_name('weights.json').read_text(encoding='utf-8-sig'))
     out={};limits={};models={};seen=set()
     shared={r[0] for r in c.execute("SELECT id FROM events WHERE kind!='limit' GROUP BY id HAVING count(*)>1")}
     proofs={}
-    conflicts = dict(c.execute('''SELECT id, MIN(ts) FROM events WHERE kind='usage'
+    conflicts = dict(c.execute(f'''SELECT id, MIN(ts) FROM {COPIES} WHERE kind='usage'
         GROUP BY id HAVING MIN(ts)!=MAX(ts) OR MIN(model)!=MAX(model)
         OR MIN(a)!=MAX(a) OR MIN(b)!=MAX(b) OR MIN(c)!=MAX(c)
         OR MIN(d)!=MAX(d) OR MIN(e)!=MAX(e) OR MIN(f)!=MAX(f)'''))
     for key,owner in c.execute("SELECT id,device FROM events WHERE kind='proof'"):
         proofs.setdefault(key,set()).add(owner)
-    for dev,key,ts,k,m,a,b,x,d,e,f,_ in c.execute('SELECT * FROM events WHERE ts>=? AND ts<? ORDER BY ts,id,device',(start.timestamp(),end.timestamp())):
+    for dev,key,ts,k,m,a,b,x,d,e,f in c.execute(f'SELECT * FROM {COPIES} WHERE ts>=? AND ts<? ORDER BY ts,id,device,model,a,b,c,d,e,f',(start.timestamp(),end.timestamp())):
         if k=='proof':continue
         if k=='limit':
             pool=f'{dev}/{m}/{a}min'
@@ -235,7 +263,8 @@ def report(c,month,weights=None):
             else:dev='ambiguous' if owners else 'unattributed'
         elif key in shared:dev='ambiguous'
         s=out.setdefault(dev,Counter())
-        if k=='usage' and key in conflicts:s['conflicting_usage']+=1
+        if k=='usage':
+            if key in conflicts:s['conflicting_usage']+=1
         s[k]+=1
         if k=='usage':
             s.update(dict(zip(FIELDS,[a,b,x,d,e,f])))

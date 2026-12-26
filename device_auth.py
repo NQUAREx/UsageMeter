@@ -162,7 +162,8 @@ def destination(db, url):
 
 
 def pending(db):
-    return db.execute('SELECT count(*) FROM events WHERE sent=0').fetchone()[0]
+    return db.execute('''SELECT (SELECT count(*) FROM events WHERE sent=0)
+        + (SELECT count(*) FROM variants WHERE sent=0)''').fetchone()[0]
 
 
 def send(db, url, data, token, timeout=15):
