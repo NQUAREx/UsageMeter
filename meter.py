@@ -9,6 +9,7 @@ HOME=P(os.getenv('CODEX_HOME',P.home()/'.codex'))
 BASE=P(os.getenv('LOCALAPPDATA',P.home()))/'UsageMeter'
 FIELDS='input_tokens cached_input_tokens output_tokens reasoning_output_tokens total_tokens cache_write_input_tokens'.split()
 KINDS={'proof','usage','function','custom','image_call','image_file','image_attempt','limit','mcp','command','search','file_change'}
+WITHDRAWN='withdrawn'
 COPIES='''(SELECT device,id,ts,kind,model,a,b,c,d,e,f FROM events
     UNION ALL SELECT device,id,ts,kind,model,a,b,c,d,e,f FROM variants)'''
 def digest(*args):
@@ -33,11 +34,18 @@ def connect(path):
     return c
 def extend(c):
     """Таблицы v0.2.0 остаются прежними. Всё, что в них не помещается, хранится рядом."""
-    if c.execute("SELECT 1 FROM sqlite_master WHERE name='variants'").fetchone():return
+    if c.execute("SELECT 1 FROM sqlite_master WHERE name='drafts'").fetchone():return
     c.executescript("""
     BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS variants(device TEXT,id TEXT,ts INTEGER,kind TEXT,model TEXT,a INTEGER,b INTEGER,c INTEGER,d INTEGER,e INTEGER,f INTEGER,sent INTEGER DEFAULT 0,PRIMARY KEY(device,id,ts,kind,model,a,b,c,d,e,f));
     CREATE INDEX IF NOT EXISTS pending_variants ON variants(sent);
+    CREATE TABLE IF NOT EXISTS more_tasks(turn TEXT,thread TEXT,ms INTEGER,PRIMARY KEY(turn,thread,ms));
+    CREATE TABLE IF NOT EXISTS more_links(response TEXT,turn TEXT,PRIMARY KEY(response,turn));
+    CREATE INDEX IF NOT EXISTS task_times ON tasks(thread,ms);
+    CREATE INDEX IF NOT EXISTS more_task_times ON more_tasks(thread,ms);
+    CREATE INDEX IF NOT EXISTS link_turns ON links(turn);
+    CREATE TABLE IF NOT EXISTS holds(id TEXT,reason TEXT,PRIMARY KEY(id,reason));
+    CREATE TABLE IF NOT EXISTS drafts(device TEXT,id TEXT,PRIMARY KEY(device,id));
     COMMIT;
     """)
 def device(c):
@@ -53,12 +61,18 @@ def put(c,dev,key,ts,kind,model='-',values=()):
     if not valid(row):raise ValueError()
     store(c,row)
 def store(c,row,sent=0):
-    """Первая версия остаётся в events. Отличающиеся копии расхода не теряются."""
+    """Первая версия остаётся в events. Отличающиеся копии расхода и отзыв proof не теряются."""
     row=tuple(row)
     if c.execute('INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(*row,sent)).rowcount:return
-    if row[3]!='usage':return
+    if row[3]!='usage' and row[3:5]!=('proof',WITHDRAWN):return
     if c.execute('SELECT * FROM events WHERE device=? AND id=?',row[:2]).fetchone()[:-1]!=row:
         c.execute('INSERT OR IGNORE INTO variants VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(*row,sent))
+def relate(c,table,*row):
+    """Первая связь остаётся в таблице v0.2.0, остальные попадают в more_*."""
+    marks=','.join('?'*len(row))
+    if c.execute(f'INSERT OR IGNORE INTO {table} VALUES({marks})',row).rowcount:return
+    if c.execute(f'SELECT * FROM {table} WHERE {"turn" if table=="tasks" else "response"}=?',row[:1]).fetchone()!=row:
+        c.execute(f'INSERT OR IGNORE INTO more_{table} VALUES({marks})',row)
 def snapshot(c,dev,ts,r):
     for slot in ['primary','secondary']:
         w=r.get(slot) or {}
@@ -107,13 +121,13 @@ def parse(c,dev,r,state,thread):
         state[0]=tier if tier in ('priority','default') else 'unknown'
     if k=='event_msg' and t=='task_started' and p.get('turn_id') and thread:
         ms=round(datetime.fromisoformat(r['timestamp']).timestamp()*1000)
-        c.execute('INSERT OR IGNORE INTO tasks VALUES(?,?,?)',(digest(p['turn_id']),thread,ms))
+        relate(c,'tasks',digest(p['turn_id']),thread,ms)
     if k=='token_usage_record':
         u=p['usage']
         if not p.get('response_id'):raise ValueError()
         put(c,dev,p['response_id'],ts,'usage',label(p['model'])+'.'+state[0],[u[x] for x in FIELDS[:-1]]+[u.get(FIELDS[-1],0)])
         turn=p.get('root_turn_id') or p.get('turn_id')
-        if turn:c.execute('INSERT OR IGNORE INTO links VALUES(?,?)',(digest('usage',p['response_id']),digest(turn)))
+        if turn:relate(c,'links',digest('usage',p['response_id']),digest(turn))
     elif k=='event_msg' and t=='token_count':
         snapshot(c,dev,ts,p.get('rate_limits') or {})
     elif k=='event_msg' and t=='item_completed':
@@ -127,6 +141,39 @@ def parse(c,dev,r,state,thread):
         put(c,dev,key,ts,{'function_call':'function','custom_tool_call':'custom','image_generation_call':'image_call'}[t])
         if p.get('name') in ('imagegen','image_gen__imagegen') or (p.get('name')=='exec' and re.search(r'\btools\.image_gen__imagegen\s*\(',p.get('input',''))):
             put(c,dev,key,ts,'image_attempt')
+def attribute(c,dev):
+    """Подтверждает ответ, только если локальный старт однозначно указывает на его ход.
+
+    Новые записи могут лишь убрать подтверждение, поэтому итог не зависит от порядка чтения журналов.
+    """
+    starts={}
+    for thread,ms,turn in c.execute(' UNION '.join(f'''SELECT s.thread,s.ms,t.turn FROM starts s
+            JOIN {table} t ON t.thread=s.thread AND t.ms BETWEEN s.ms-999 AND s.ms+999''' for table in ('tasks','more_tasks'))):
+        starts.setdefault((thread,ms),set()).add(turn)
+    unclear={turn for turns in starts.values() if len(turns)>1 for turn in turns}
+    c.execute('CREATE TEMP TABLE IF NOT EXISTS matched(turn TEXT PRIMARY KEY,unclear INTEGER)')
+    c.execute('DELETE FROM matched')
+    c.executemany('INSERT INTO matched VALUES(?,?)',[(t,t in unclear) for t in set().union(*starts.values())])
+    c.execute('''CREATE TEMP VIEW IF NOT EXISTS origins AS SELECT l.response,m.unclear FROM matched m
+        JOIN (SELECT response,turn FROM links UNION ALL SELECT response,turn FROM more_links) l ON l.turn=m.turn''')
+    c.execute("INSERT OR IGNORE INTO holds SELECT response,'several_turns' FROM origins WHERE unclear")
+    c.execute("INSERT OR IGNORE INTO holds SELECT response,'several_links' FROM origins WHERE response IN (SELECT response FROM more_links)")
+    c.create_function('proofkey',1,lambda x:digest('proof',x),deterministic=True)
+    new=c.execute('''SELECT DISTINCT e.device,proofkey(e.id),e.ts FROM origins o JOIN events e ON e.id=o.response
+        WHERE e.kind='usage' AND e.device=? AND e.id NOT IN (SELECT id FROM holds)''',(dev,)).fetchall()
+    for row in new:
+        if c.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,'proof','-',0,0,0,0,0,0,0)",row).rowcount:
+            c.execute('INSERT OR IGNORE INTO drafts VALUES(?,?)',row[:2])
+    # Точно не покидавшее ПК подтверждение убираем. Любое другое отзываем строкой прежнего формата.
+    # Исходный proof уходит ещё раз перед отзывом: сервер мог смениться или восстановиться из копии.
+    for ts,key,sent,draft in c.execute('''SELECT e.ts,e.id,e.sent,d.id FROM (SELECT DISTINCT proofkey(id) id FROM holds) h
+            JOIN events e ON e.device=? AND e.id=h.id LEFT JOIN drafts d ON d.device=e.device AND d.id=e.id
+            WHERE NOT EXISTS (SELECT 1 FROM variants v WHERE v.device=e.device AND v.id=e.id AND v.model=?)''',(dev,WITHDRAWN)).fetchall():
+        if draft and not sent:
+            for table in ('events','drafts'):c.execute(f'DELETE FROM {table} WHERE device=? AND id=?',(dev,key))
+        else:
+            store(c,(dev,key,ts,'proof',WITHDRAWN,0,0,0,0,0,0))
+            c.execute('UPDATE events SET sent=0 WHERE device=? AND id=?',(dev,key))
 def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
     dev=device(c);fail=local_starts(c,logs)
     with c:
@@ -157,12 +204,7 @@ def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
                     c.execute('INSERT OR REPLACE INTO offsets VALUES(?,?,?,?)',(key,pos,errors,state[0]))
             except (OSError,ValueError,AttributeError):fail+=1
     with c:
-        c.create_function('proofkey',1,lambda x:digest('proof',x))
-        c.execute('''INSERT OR IGNORE INTO events
-            SELECT e.device,proofkey(e.id),e.ts,'proof','-',0,0,0,0,0,0,0 FROM events e
-            JOIN links l ON l.response=e.id JOIN tasks t ON t.turn=l.turn
-            JOIN starts s ON s.thread=t.thread AND s.ms BETWEEN t.ms-999 AND t.ms+999
-            WHERE e.kind='usage' AND e.device=?''',(dev,))
+        attribute(c,dev)
         for path in (home/'generated_images').rglob('*'):
             if path.suffix.lower() in ('.png','.jpg','.jpeg','.webp'):
                 try:
@@ -171,12 +213,13 @@ def scan(c,home=HOME,logs=BASE.parent/"Codex"/"Logs"):
                 except OSError:fail+=1
     return fail
 def batch(c):
-    # Вторые версии уходят после первых.
+    # Вторые версии уходят после первых. До обращения к сети proof перестаёт быть черновиком.
     with c:
         if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
         for table in ('events','variants'):
             rows=c.execute(f'SELECT rowid,* FROM {table} WHERE sent=0 LIMIT 250').fetchall()
             if rows:break
+        if table=='events':c.executemany('DELETE FROM drafts WHERE device=? AND id=?',[r[1:3] for r in rows if r[4]=='proof'])
     return table,rows
 def sync(c,url,deadline=None):
     while True:
@@ -240,8 +283,12 @@ def report(c,month,weights=None):
         GROUP BY id HAVING MIN(ts)!=MAX(ts) OR MIN(model)!=MAX(model)
         OR MIN(a)!=MAX(a) OR MIN(b)!=MAX(b) OR MIN(c)!=MAX(c)
         OR MIN(d)!=MAX(d) OR MIN(e)!=MAX(e) OR MIN(f)!=MAX(f)'''))
-    for key,owner in c.execute("SELECT id,device FROM events WHERE kind='proof'"):
-        proofs.setdefault(key,set()).add(owner)
+    withdrawn=set(c.execute(f"SELECT id,device FROM {COPIES} WHERE kind='proof' AND model=?",(WITHDRAWN,)))
+    for proof in c.execute("SELECT id,device FROM events WHERE kind='proof'"):
+        if proof not in withdrawn:proofs.setdefault(proof[0],set()).add(proof[1])
+    withdrawn={key for key,_ in withdrawn}
+    holds={}
+    for key,reason in c.execute('SELECT id,reason FROM holds'):holds.setdefault(key,[]).append(reason)
     for dev,key,ts,k,m,a,b,x,d,e,f in c.execute(f'SELECT * FROM {COPIES} WHERE ts>=? AND ts<? ORDER BY ts,id,device,model,a,b,c,d,e,f',(start.timestamp(),end.timestamp())):
         if k=='proof':continue
         if k=='limit':
@@ -265,6 +312,8 @@ def report(c,month,weights=None):
         s=out.setdefault(dev,Counter())
         if k=='usage':
             if key in conflicts:s['conflicting_usage']+=1
+            if digest('proof',key) in withdrawn:s['withdrawn_proof']+=1
+            for reason in holds.get(key,[]):s[reason]+=1
         s[k]+=1
         if k=='usage':
             s.update(dict(zip(FIELDS,[a,b,x,d,e,f])))
